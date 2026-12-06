@@ -12,7 +12,7 @@ IVERILOG ?= iverilog
 VVP      ?= vvp
 GTKWAVE  ?= gtkwave
 YOSYS    ?= yosys
-OPENLANE ?= openlane
+OPENLANE ?= python3 -m openlane
 
 TOP      ?= tb_uart
 RTL      := rtl/uart_top.v rtl/uart_tx.v rtl/uart_rx.v
@@ -32,7 +32,7 @@ synth:
 	$(YOSYS) -p "read_verilog $(RTL); synth -top uart_top; stat"
 
 openlane:
-	$(OPENLANE) config.json
+	$(OPENLANE) --dockerized config.json
 
 clean:
 	rm -f sim.out *.vcd
