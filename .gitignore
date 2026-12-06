@@ -1,0 +1,23 @@
+# Simulation / tool logs
+sim.out
+*.vcd
+*.fst
+*.log
+
+# OpenLane / synthesis
+runs/
+*.gds
+*.def
+*.lef
+*.lib
+*.odb
+*.sdf
+*.spef
+*.nl.v
+*.pnl.v
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

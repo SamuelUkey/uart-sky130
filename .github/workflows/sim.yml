@@ -1,0 +1,28 @@
+name: simulation
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  testbench:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Icarus Verilog
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iverilog
+
+      - name: Run self-checking testbench
+        run: make sim
+
+      - name: Upload waveform
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb_uart-vcd
+          path: tb_uart.vcd
+          if-no-files-found: ignore
