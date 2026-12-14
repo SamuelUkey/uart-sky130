@@ -1,24 +1,23 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  run-openlane.sh — run the RTL-to-GDS flow with OpenLane 2 (Docker)
+#  run-openlane.sh — run the RTL-to-GDS flow with OpenLane 2 (native Nix)
 #
 #  Usage:
-#    bash scripts/run-openlane.sh            # full flow
-#    bash scripts/run-openlane.sh --last-run --flow openinklayout   # view GDS
+#    bash scripts/run-openlane.sh                                  # full flow
+#    bash scripts/run-openlane.sh --last-run --flow openinklayout  # view GDS
 # =============================================================================
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# Prefer the project virtual environment if it exists.
-if [ -f "$HOME/openlane-venv/bin/activate" ]; then
-    # shellcheck disable=SC1091
-    source "$HOME/openlane-venv/bin/activate"
-fi
+# Make the Nix-profile (OpenLane) binaries available.
+export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH"
 
-if ! command -v docker >/dev/null 2>&1; then
-    echo "ERROR: docker not found. Start Docker Desktop and enable WSL integration." >&2
+if ! command -v openlane >/dev/null 2>&1; then
+    echo "ERROR: 'openlane' not found." >&2
+    echo "Install it once with: nix profile install github:efabless/openlane2" >&2
+    echo "or run: bash scripts/setup-native.sh" >&2
     exit 1
 fi
 
-python3 -m openlane --dockerized "$@" config.json
+exec openlane "$@" config.json
