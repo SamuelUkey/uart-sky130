@@ -12,9 +12,12 @@ about this project, with concise answers. Practice saying them out loud.
 > then shifts out a 9-bit register `{stop, data[7:0]}` one bit every
 > `CLKS_PER_BIT` clocks.
 > The receiver synchronizes the asynchronous `rx` line through two flops, detects
-> a falling start edge, checks the start bit at half a bit time (glitch filter),
-> then samples each of the 8 data bits at its center. A valid high stop bit
-> produces a one-cycle `rx_valid` pulse with the byte.
+> a falling start edge, and then samples every bit 16× per bit period. It keeps
+> the three samples closest to mid-bit (7/16, 8/16, 9/16) and majority-votes them
+> 2-of-3, so a single noisy sample cannot flip a bit. The start bit has to win
+> the vote too, which filters short glitches. A stop bit that wins the vote
+> produces a one-cycle `rx_valid` pulse with the byte; otherwise the frame is
+> dropped as a framing error.
 
 **Q: Why a shift register in the transmitter instead of separate states?**
 > It guarantees that the start, every data bit, and the stop bit each last exactly
@@ -24,7 +27,22 @@ about this project, with concise answers. Practice saying them out loud.
 **Q: Why do you sample in the middle of a bit?**
 > The signal has finite rise/fall time and the receiver's clock is not phase-locked
 > to the transmitter. Sampling at the center maximizes margin to both edges, so
-> small baud mismatch or jitter doesn't corrupt the bit.
+> small baud mismatch or jitter doesn't corrupt the bit. With 16× oversampling I
+> take three samples around that center and vote, which adds noise margin without
+> needing an analog filter.
+
+**Q: Why majority-vote three samples instead of sampling once at the center?**
+> A single sample can be corrupted by a noise spike or a metastable event at that
+> exact instant. Three samples 1/16 of a bit apart give spatial redundancy: two
+> clean samples outvote one bad one. It costs two extra flops and a three-input
+> majority gate per receiver, which is cheap at Sky130 area.
+
+**Q: How is the 16× oversampling implemented?**
+> No extra clock divider: `CLKS_PER_BIT` is the bit period, so sample points are
+> just `CLKS_PER_BIT × {7,8,9} / 16`. I latch `rx_sync` when the bit counter
+> equals those values. For the default 434 clocks that is at cycles 189, 217 and
+> 244 of the bit. `OVERSAMPLE` is a parameter, so the sample points move
+> automatically if the clock or baud changes.
 
 **Q: How did you choose `CLKS_PER_BIT`?**
 > `CLKS_PER_BIT = round(clk_freq / baud)`. At 50 MHz and 115200 baud that's 434,
@@ -41,17 +59,20 @@ about this project, with concise answers. Practice saying them out loud.
 > is single-clock. The TX side is purely synchronous.
 
 **Q: Why check the start bit at half a bit?**
-> It rejects a short glitch that briefly pulls the line low. If the line is low
-> half a bit later, it's a real start bit; if it's high again, we return to idle.
+> I don't check it at a single instant any more; the start bit goes through the
+> same 3-sample majority vote. A short glitch that only covers one or two of the
+> sample points loses the vote, so the receiver returns to idle instead of
+> receiving a bogus frame.
 
 **Q: How do you detect a framing error?**
-> Sample the stop bit at its center. If it's not high, the frame is malformed and
-> the byte is dropped instead of asserting `rx_valid`.
+> Vote the stop bit. If the majority is not high, the frame is malformed and the
+> byte is dropped instead of asserting `rx_valid`.
 
 **Q: What's a limitation, and how would you fix it?**
 > After a framing error the receiver returns to idle immediately; a real UART
 > waits for the line to go high before accepting a new start. I'd add a cleanup
-> state. I'd also move to 16× oversampling with majority voting for noise immunity.
+> state. The receiver also has no FIFO, so a byte can be lost if software doesn't
+> read it before the next one arrives.
 
 **Q: How would you add a CPU interface?**
 > Wrap the core in an AXI4-Lite or APB slave: a register block with TX data,
@@ -62,14 +83,23 @@ about this project, with concise answers. Practice saying them out loud.
 ## Verification
 
 **Q: How did you verify it?**
-> A self-checking loopback testbench: `tx` is wired to `rx`, and the test sends
-> bytes chosen to hit every bit pattern (`0x00`, `0xFF`, `0x55`, `0xAA`, `0x41`,
-> `0x7E`, `0x81`, `0xC3`). Each result is compared to the sent value; the
-> testbench reports PASS/FAIL per byte and a final summary.
+> A self-checking testbench with 17 checks. First, an 8-vector loopback through the
+> real transmitter: `0x00`, `0xFF`, `0x55`, `0xAA`, `0x41`, `0x7E`, `0x81`, `0xC3`.
+> Then the receiver is driven directly to stress the oversampling: exact-baud
+> bytes, a ±1 clock/bit baud error, 3-clock noise spikes in the middle of a data
+> bit, a short idle glitch that must be rejected, and a missing stop bit that must
+> produce a framing error. Each result is compared to the expected byte and the
+> log shows PASS/FAIL per check.
 
-**Q: Why those test vectors?**
+**Q: Why those loopback test vectors?**
 > They exercise all-zeros, all-ones, alternating patterns, and MSB/LSB boundaries,
 > which catch bit-order and shift-register bugs.
+
+**Q: How do you know the oversampling actually helps?**
+> The noise tests inject a 3-clock spike around the mid-bit sample window. With a
+> single mid-bit sample that would flip the bit; with the 2-of-3 vote the byte
+> comes back correct. The baud-error tests move the sampling window off center by
+> a full clock per bit and the frame still decodes.
 
 **Q: How would you measure coverage?**
 > Add functional coverage on the 256 possible bytes, plus toggle coverage on the
@@ -133,9 +163,9 @@ about this project, with concise answers. Practice saying them out loud.
 ## Resume framing
 
 > "Designed an 8N1 UART transceiver in Verilog — FSM-based TX/RX, a 2-flop
-> synchronizer for the asynchronous RX line, and mid-bit sampling. Verified with a
-> self-checking loopback testbench. Hardened the design through the full
+> synchronizer for the asynchronous RX line, and a 16× oversampling receiver
+> with 2-of-3 majority voting for noise immunity. Verified with a self-checking
+> loopback and noise/baud-error testbench. Hardened the design through the full
 > RTL-to-GDS flow using OpenLane/OpenROAD and the Sky130 PDK; achieved timing
-> closure at 50 MHz with 0 DRC and 0 LVS violations."
-
-Fill in the real numbers from `runs/<RUN>/final/metrics.csv` before you say it.
+> closure at 50 MHz with 0 DRC and 0 LVS violations (566 std cells, 11,503 µm²,
+> 0.48 mW)."

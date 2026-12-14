@@ -13,13 +13,13 @@ implementation flow, not just RTL.
 
 | Check | Tool | Result |
 |---|---|---|
-| Functional simulation | Icarus Verilog 14.0 | **8/8 test vectors pass** |
-| Lint | Verilator 5.055 (`-Wall`) | **clean, 0 warnings** |
-| Synthesis | Yosys 0.71 | **340 cells** (TX 127, RX 213) |
-| RTL → GDS | OpenLane 2 + Sky130 | _pending (needs WSL2 + Docker)_ |
+| Functional simulation | Icarus Verilog 12.0 | **17/17 checks pass** (8 loopback + 9 RX stress) |
+| Lint | Verilator 5.018 (`-Wall`) | **clean, 0 warnings** |
+| Synthesis | Yosys 0.52 | **394 cells** (TX 147, RX 247) |
+| RTL → GDS | OpenLane 2.3.10 + Sky130 | **GDS generated, 0 DRC / 0 LVS** (see §4) |
 
-The simulation also runs in CI on every push via
-`.github/workflows/sim.yml`.
+The simulation and Verilator lint run in CI on every push via
+`.github/workflows/checks.yml`.
 
 ---
 
@@ -36,7 +36,9 @@ idle  start      data[0] data[1] ... data[7]  stop   idle
 * **Baud rate** is set by `CLKS_PER_BIT` (clock cycles per bit).
 * Default: 50 MHz clock / 115200 baud → `CLKS_PER_BIT = 434`.
 * The receiver uses a **2-flop synchronizer** (the `rx` line is asynchronous),
-  a **half-bit glitch check** on the start bit, and **mid-bit sampling**.
+  **16× oversampling**, a **2-of-3 majority vote** at 7/16, 8/16 and 9/16 of
+  every bit (noise immunity plus start-glitch rejection), and a stop-bit
+  framing check.
 * `rx_valid` pulses for one clock when a byte is received; `tx_ready` indicates
   the transmitter can accept a new byte.
 
@@ -49,7 +51,7 @@ idle  start      data[0] data[1] ... data[7]  stop   idle
                  │            uart_top          │
                  │                              │
                  │            uart_rx           │
-   rx           ─┤  (sync → start → data → stop)├─ rx_data[7:0]
+   rx           ─┤  (sync → 16x oversample → vote)├─ rx_data[7:0]
                  │                              ├─ rx_valid
                  └──────────────────────────────┘
                           clk, rst
@@ -60,9 +62,9 @@ idle  start      data[0] data[1] ... data[7]  stop   idle
 | File | Purpose |
 |---|---|
 | `rtl/uart_tx.v` | 8N1 transmitter |
-| `rtl/uart_rx.v` | 8N1 receiver (synchronizer + FSM) |
+| `rtl/uart_rx.v` | 8N1 receiver (synchronizer, 16× oversampling, majority vote) |
 | `rtl/uart_top.v` | Top-level wrapper (the ASIC top) |
-| `tb/tb_uart.v` | Self-checking loopback testbench |
+| `tb/tb_uart.v` | Self-checking loopback + receiver-stress testbench |
 | `config.json` | OpenLane 2 design configuration |
 | `pin_order.cfg` | Pin placement for the hardened macro |
 | `docs/architecture.md` | FSM / timing / design notes |
@@ -80,13 +82,19 @@ uart-sky130/
 ├── tb/
 │   └── tb_uart.v
 ├── docs/
-│   └── architecture.md
+│   ├── architecture.md
+│   └── interview-notes.md
 ├── scripts/
+│   ├── setup-native.sh
 │   ├── setup-wsl.sh
-│   └── run-openlane.sh
+│   ├── run-openlane.sh
+│   └── openlane_gui.py
+├── .github/workflows/
+│   └── checks.yml       # simulation + lint CI
 ├── config.json          # OpenLane 2 configuration
 ├── pin_order.cfg
 ├── Makefile
+├── LICENSE
 └── README.md
 ```
 
@@ -94,7 +102,60 @@ uart-sky130/
 
 ## 3. Quick start
 
-### Option A — simulate on Windows (fastest first step)
+### This machine — native Ubuntu + Nix (recommended)
+
+OpenLane 2 is installed with Nix (no Docker needed).
+
+```bash
+# one-time install (already done here):
+bash scripts/setup-native.sh
+
+# every session:
+cd "/mnt/ldm/Volume2/RTL-to-GDS using OpenLane + Sky130"
+make check                # sim + synthesis (fast)
+make lint                 # Verilator -Wall
+make openlane             # RTL -> GDS with OpenLane 2 + Sky130
+make metrics              # headline numbers of the newest run
+make wave                 # GTKWave waveform (optional)
+```
+
+The GDS lands in `runs/RUN_<timestamp>/final/gds/uart_top.gds`.
+
+View the finished layout in KLayout:
+
+```bash
+bash scripts/run-openlane.sh --last-run --flow openinklayout
+```
+
+> The Sky130 PDK is downloaded once by `openlane --smoke-test`
+> (see `scripts/setup-native.sh`) and cached in the user's home directory.
+
+### How to check the result
+
+| Command | What it proves | What to look for |
+|---|---|---|
+| `make check` | RTL compiles, 17/17 functional checks, Yosys elaborates | `ALL 17 TESTS PASSED` |
+| `make lint` | Verilator `-Wall` is clean | no output, exit code 0 |
+| `make openlane` | full RTL → GDS + signoff (DRC, LVS, antenna, STA) | `Flow complete`, `DRC Passed`, `LVS Passed` |
+| `make metrics` | headline numbers of the newest run | 566 cells, 0 DRC, 0 LVS |
+
+To audit the signoff yourself, open:
+
+| File | Contents |
+|---|---|
+| `runs/<RUN>/final/metrics.csv` | every metric: area, timing, power, DRC/LVS counts |
+| `runs/<RUN>/final/gds/uart_top.gds` | final layout (open with KLayout) |
+| `runs/<RUN>/62-magic-drc/reports/drc_violations.magic.rpt` | Magic DRC report |
+| `runs/<RUN>/63-klayout-drc/reports/drc_violations.klayout.json` | KLayout DRC report |
+| `runs/<RUN>/68-netgen-lvs/reports/lvs.netgen.rpt` | LVS report |
+| `runs/<RUN>/74-misc-reportmanufacturability/manufacturability.rpt` | antenna / manufacturability summary |
+
+A run is green when `final/metrics.csv` has
+`magic__drc_error__count,0`, `klayout__drc_error__count,0`,
+`design__lvs_error__count,0` and positive `timing__setup__ws` /
+`timing__hold__ws` at every corner.
+
+### Option A2 — simulate on Windows (only if not on Linux)
 
 Install [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build/releases)
 (portable; contains `iverilog`, `vvp`, `gtkwave`, `yosys`), then from the
@@ -115,10 +176,10 @@ vvp sim.out
 Expected output ends with:
 
 ```
-===== ALL TESTS PASSED =====
+===== ALL 17 TESTS PASSED =====
 ```
 
-### Option B — the full flow (WSL2 + Docker + OpenLane 2)
+### Option B — the full flow, Windows (WSL2 + Docker + OpenLane 2)
 
 OpenLane runs on Linux. On Windows it uses **WSL2 + Docker Desktop**.
 
@@ -220,21 +281,23 @@ Open `runs/<RUN>/final/metrics.csv` and record:
 
 | Metric | Where to find it | Your value |
 |---|---|---|
-| Die area (µm²) | `design__die__area` | |
-| Std-cell count | `design__instance__count` | |
-| Clock period (ns) | `CLOCK_PERIOD` | 20 |
-| Worst setup slack (ns) | `timing__setup__ws` | |
-| Worst hold slack (ns) | `timing__hold__ws` | |
-| Total power (mW) | `power__total` | |
-| DRC violations | `Magic__drc_error__count` / `KLayout__drc_error__count` | target 0 |
-| LVS | `design__lvs_error__count` | target 0 |
+| Die area (µm²) | `design__die__area` | **11,503** |
+| Std-cell count | `design__instance__count` | **566** |
+| Clock period (ns) | `CLOCK_PERIOD` | 20 (50 MHz) |
+| Worst setup slack (ns) | `timing__setup__ws` | **+12.53** (met) |
+| Worst hold slack (ns) | `timing__hold__ws` | **+0.11** (met) |
+| Total power (mW) | `power__total` | **0.482** |
+| DRC violations | `magic__drc_error__count` / `klayout__drc_error__count` | **0 / 0** |
+| LVS | `design__lvs_error__count` | **0** |
 
 A good resume line looks like:
 
-> **UART ASIC (Sky130)** — Designed an 8N1 UART transceiver in Verilog and took it
-> through the full RTL-to-GDS flow with OpenLane/Yosys/OpenROAD. Verified with a
-> self-checking loopback testbench. Final macro: **~X,XXX std cells, XX,XXX µm²,
-> timing clean at 50 MHz (WNS +X.XX ns), 0 DRC / 0 LVS violations.**
+> **UART ASIC (Sky130)** — Designed an 8N1 UART transceiver in Verilog with a
+> 16× oversampling receiver and 2-of-3 majority voting, and took it through the
+> full RTL-to-GDS flow with OpenLane/Yosys/OpenROAD. Verified with a
+> self-checking loopback + noise/baud-error testbench. Final macro: **566 std
+> cells, 11,503 µm², timing clean at 50 MHz (setup slack +12.53 ns, hold
+> +0.11 ns), 0 DRC / 0 LVS violations, 0.48 mW.**
 
 ---
 
@@ -242,18 +305,18 @@ A good resume line looks like:
 
 | Symptom | Fix |
 |---|---|
-| `docker: command not found` / daemon error | Start Docker Desktop; enable WSL integration for Ubuntu; run `docker run hello-world` |
-| `openlane: command not found` | `source ~/openlane-venv/bin/activate` |
-| Flow is very slow | Move the project from `/mnt/e/...` to `~/` |
-| KLayout window doesn’t open | Windows 11: update WSL (`wsl --update`) for WSLg. Windows 10: install VcXsrv, `export DISPLAY=:0` |
-| PDK download fails | Check disk space and network; rerun `python3 -m openlane --dockerized --smoke-test` |
-| Permission errors on copied files | `sudo chown -R $USER:$USER ~/uart-sky130` |
+| `openlane: command not found` | Open a new terminal (Nix adds `~/.nix-profile/bin`), or run `nix profile add github:efabless/openlane2` |
+| `Syntax Error ... missing Direction at 'Pin'` | `pin_order.cfg` has no comment syntax — only `#N/#S/#E/#W` sections, pin regexes, `@` annotations and `$` virtual pins |
+| Flow fails on a path with spaces | Run from a space-free path; this repo's real folder is `RTL-to-GDS-OpenLane-Sky130` (old spaced name is a symlink) |
+| PDK missing | `openlane --smoke-test` (downloads Sky130 into `~/.volare`) |
+| KLayout window doesn’t open | Linux: check `$DISPLAY`/`$WAYLAND_DISPLAY`; Windows: WSLg or VcXsrv + `export DISPLAY=:0` |
+| Flow is very slow on `/mnt/...` | It works here, but an ext4 path (`~/...`) is faster |
 
 ---
 
 ## 6. Roadmap (make it stronger)
 
-1. **16× oversampling + majority vote** in the receiver (noise immunity).
+1. ~~**16× oversampling + majority vote** in the receiver (noise immunity).~~ ✅
 2. **TX/RX FIFOs** (decouple CPU from the serial line).
 3. **AXI4-Lite or APB register interface** (turn it into a real SoC peripheral).
 4. **cocotb / UVM testbench** with functional coverage.
@@ -263,4 +326,4 @@ A good resume line looks like:
 
 ## 7. License
 
-MIT — do whatever you like, attribution appreciated.
+MIT — see [`LICENSE`](LICENSE).

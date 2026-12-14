@@ -9,7 +9,8 @@
 `timescale 1ns / 1ps
 
 module uart_top #(
-    parameter [15:0] CLKS_PER_BIT = 434
+    parameter [15:0] CLKS_PER_BIT = 434,
+    parameter integer OVERSAMPLE  = 16
 ) (
     input  wire       clk,
     input  wire       rst,
@@ -38,7 +39,8 @@ module uart_top #(
     );
 
     uart_rx #(
-        .CLKS_PER_BIT (CLKS_PER_BIT)
+        .CLKS_PER_BIT (CLKS_PER_BIT),
+        .OVERSAMPLE   (OVERSAMPLE)
     ) u_rx (
         .clk      (clk),
         .rst      (rst),

@@ -1,11 +1,11 @@
-name: simulation
+name: checks
 
 on:
   push:
   pull_request:
 
 jobs:
-  testbench:
+  simulation:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -26,3 +26,17 @@ jobs:
           name: tb_uart-vcd
           path: tb_uart.vcd
           if-no-files-found: ignore
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Verilator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator
+
+      - name: Lint RTL
+        run: make lint

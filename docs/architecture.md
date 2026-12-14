@@ -49,9 +49,10 @@ cycles, which keeps the baud rate exact.
 
 ```
                  start edge
- IDLE ─────────────────────► START ──(line still low?)──► DATA
-  wait for                    wait HALF_BIT                 sample 8 bits
-  1→0 on rx                   │                              at mid-bit
+ IDLE ─────────────────────► START ──(majority says low?)──► DATA
+  wait for                    oversample                      oversample
+  1→0 on rx                   the start bit                   8 data bits
+                              │
                               └──(glitch)──► IDLE
  DATA ──(8 bits done)──► STOP ──(stop==1)──► IDLE + rx_valid
                           │
@@ -61,13 +62,24 @@ cycles, which keeps the baud rate exact.
 1. **Synchronizer.** `rx` is asynchronous, so it passes through two flops
    (`rx_meta → rx_sync`). `rx_prev` keeps the previous `rx_sync` to detect a
    1→0 transition.
-2. **Start detection.** In IDLE, a high→low transition starts the frame.
-3. **Glitch check.** Wait half a bit; if the line is high again, it was noise.
-4. **Data sampling.** Wait one full bit period per sample; because we are
-   already half a bit into the start bit, every sample lands at the **center**
-   of its data bit.
-5. **Stop check.** Sample the stop bit at its center. Only a high stop bit
-   produces `rx_valid`; otherwise the byte is dropped (framing error).
+2. **Start detection.** In IDLE, a high→low transition starts a bit counter.
+3. **16× oversampling.** `CLKS_PER_BIT` clocks make one bit, so the sample
+   points are derived directly from the bit period: the receiver latches
+   `rx_sync` at **7/16, 8/16 and 9/16** of every bit. With a divide-by-16 clock
+   tick that would be the 7th, 8th and 9th tick of the bit, i.e. 16×
+   oversampling with no extra clock divider — only three flops.
+4. **Majority vote.** The three samples are voted 2-of-3
+   (`(a&b) | (b&c) | (a&c)`). One noisy sample cannot flip the received bit.
+5. **Start-bit glitch filter.** A short low glitch on an idle line will not win
+   the vote on the start bit, so the frame is discarded before any data is
+   shifted in.
+6. **Stop check.** Vote the stop bit; only a high result produces `rx_valid`.
+   Otherwise the byte is dropped (framing error).
+
+The three samples are 4 clocks apart at `CLKS_PER_BIT = 64` and 27 clocks apart
+at 434, so the vote also tolerates a few clocks of baud-rate mismatch — the
+sample window stays inside the bit for ±2–3 % error across a full frame.
+
 
 ## 4. Interface
 
@@ -88,11 +100,12 @@ cycles, which keeps the baud rate exact.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `CLKS_PER_BIT` | 434 | clock cycles per UART bit |
+| `OVERSAMPLE` | 16 | receiver samples per bit (even, ≥ 4) |
 
 ## 6. Verification plan
 
-The testbench (`tb/tb_uart.v`) wires `tx` back to `rx` and sends a set of bytes
-chosen to exercise every bit pattern:
+The testbench (`tb/tb_uart.v`) runs 17 checks. First it wires `tx` back to `rx`
+and sends a set of bytes chosen to exercise every bit pattern:
 
 | Byte | Why |
 |---|---|
@@ -103,8 +116,22 @@ chosen to exercise every bit pattern:
 | `0x7E` / `0x81` | MSB/LSB boundaries |
 | `0xC3` | mixed pattern |
 
-Each byte is checked against the transmitted value; the testbench prints
-`PASS`/`FAIL` per byte and a final summary.
+Then it disconnects the loopback, drives `rx` directly, and stresses the
+oversampled receiver:
+
+| Test | Expected |
+|---|---|
+| Exact baud, `0x5A`, `0xC3` | received intact |
+| Baud −1 clock/bit, `0x96` | received intact |
+| Baud +1 clock/bit, `0x69` | received intact |
+| 3-clock spike mid-bit, `0x77`, `0xEF` | majority vote masks it |
+| 2-clock low glitch while idle | no byte (rejected as start bit) |
+| Missing stop bit, `0x3C` | no byte (framing error) |
+| Good frame after the rejects, `0xA5` | received intact (recovers) |
+
+Each check prints `PASS`/`FAIL` with the byte that was expected and the byte
+that came back, so a decode failure is visible directly in the log.
+
 
 ## 7. Known limitations (and how to fix them)
 
@@ -112,8 +139,7 @@ Each byte is checked against the transmitted value; the testbench prints
 |---|---|
 | Stop-bit framing error has no “wait for idle” state | Add `S_CLEANUP` that waits for `rx` high |
 | No parity / 2 stop bits | Parameterize frame length/parity |
-| Mid-bit sampling only | Add 16× oversampling with majority vote |
-| No input debounce beyond 2-flop sync | Add a digital glitch filter |
+| Only 3 samples per bit (2-of-3 vote) | Increase the vote to 5-of-7 or run a proper digital glitch filter |
 | Single-byte, no buffering | Add TX/RX FIFOs |
 | No CPU interface | Wrap in an AXI4-Lite or APB slave |
 
